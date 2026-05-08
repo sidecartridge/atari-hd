@@ -1,0 +1,103 @@
+name: release
+
+# Triggered on tag push (e.g. v0.1.0). Builds the runtime tarball and
+# attaches it -- along with install.sh / install.ps1 -- to a GitHub
+# Release for the tag. The installers' default tarball URL points at
+# releases/latest/download/atari-hd.tar.gz, so a fresh tag becomes the
+# new "latest" automatically.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (must already exist).'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # When dispatched manually, the workflow runs against the
+          # branch HEAD by default; check out the requested tag instead
+          # so the artefacts come from the tagged commit.
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve tag and version
+        id: meta
+        run: |
+          # github.ref looks like refs/tags/v0.1.0 on tag push.
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          echo "tag=$tag"          >> "$GITHUB_OUTPUT"
+          echo "version=$version"  >> "$GITHUB_OUTPUT"
+
+          # Sanity: tag must equal v$(cat version.txt).
+          expected="v$(cat version.txt)"
+          if [ "$tag" != "$expected" ]; then
+              echo "::error ::Tag $tag does not match version.txt ($expected)."
+              exit 1
+          fi
+
+      - name: Substitute release tag into installers
+        run: |
+          set -eu
+          tag="${{ steps.meta.outputs.tag }}"
+          # The installers carry the placeholder __RELEASE_REF__ that
+          # gets rewritten to the release tag here. Once substituted,
+          # fetching install.sh from releases/download/$tag/install.sh
+          # natively installs $tag's tarball with no extra flags. The
+          # same substituted scripts are copied into the runtime
+          # tarball too (offline uninstall path) and uploaded as
+          # standalone release assets.
+          sed -i "s/__RELEASE_REF__/$tag/g" install.sh install.ps1
+          # Sanity-check: the placeholder should be gone now and the
+          # tag should be present.
+          if grep -q __RELEASE_REF__ install.sh install.ps1; then
+              echo "::error ::Placeholder substitution failed."
+              grep -n __RELEASE_REF__ install.sh install.ps1 || true
+              exit 1
+          fi
+          grep -n "$tag" install.sh install.ps1 | head
+
+      - name: Build runtime tarball
+        run: |
+          set -eu
+          stage=$(mktemp -d)
+          pkg="$stage/atari-hd"
+          mkdir -p "$pkg"
+          # Runtime files only: tests/, drivers/, epics/, .github/,
+          # Makefile, CLAUDE.md are dev territory and stay out of the
+          # tarball. install.sh / install.ps1 *are* included so the
+          # offline uninstall path (sh $INSTALL_DIR/install.sh
+          # --uninstall) keeps working without re-downloading.
+          for item in atari_hd.py tui assets tools \
+                      atari-hd atari-hd.cmd version.txt \
+                      README.md BOOTABLE.md LICENSE \
+                      install.sh install.ps1; do
+              cp -R "$item" "$pkg/"
+          done
+          # Strip any stray __pycache__ that may have leaked in.
+          find "$pkg" -type d -name __pycache__ -prune -exec rm -rf {} +
+          (cd "$stage" && tar -czf "$GITHUB_WORKSPACE/atari-hd.tar.gz" atari-hd)
+          ls -la "$GITHUB_WORKSPACE/atari-hd.tar.gz"
+
+      - name: Create release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          files: |
+            atari-hd.tar.gz
+            install.sh
+            install.ps1
+          fail_on_unmatched_files: true
+          make_latest: true
